@@ -49,7 +49,7 @@ jobs:
         env:
           FAIL: ${{ inputs.fail-on-findings }}
         run: |
-          python3 - <<'PY'
+          python3 -I - <<'PY'
           import os, re, subprocess, sys
 
           files = subprocess.check_output(["git", "ls-files", "-z"]).decode("utf-8", "replace").split("\0")
@@ -104,6 +104,14 @@ jobs:
           PYTHON_AUDIT: ${{ inputs.python-audit }}
         run: |
           set -uo pipefail
+          escape_log() {
+            local text=${1//'%'/%25}
+            text=${text//$'\r'/%0D}
+            printf '%s' "${text//$'\n'/%0A}"
+          }
+          annotation() {
+            printf '::%s::%s\n' "$1" "$(escape_log "$2")"
+          }
           if [ -z "$WD" ]; then echo "::error::working-directory must not be empty; use '.' for the whole repository"; exit 1; fi
           wd="$WD"
           while [ "${wd#./}" != "$wd" ]; do wd="${wd#./}"; done
@@ -112,8 +120,8 @@ jobs:
           case "$wd" in
             /*|..|../*|*/..|*/../*) echo "::error::working-directory must be a relative path inside the repository"; exit 1 ;;
           esac
-          if [ ! -e "$wd" ]; then echo "::error::working-directory '$wd' does not exist"; exit 1; fi
-          if [ ! -d "$wd" ]; then echo "::error::working-directory '$wd' is not a directory"; exit 1; fi
+          if [ ! -e "$wd" ]; then annotation error "working-directory '$wd' does not exist"; exit 1; fi
+          if [ ! -d "$wd" ]; then annotation error "working-directory '$wd' is not a directory"; exit 1; fi
           case "$AUDIT_LEVEL" in
             low|moderate|high|critical) ;;
             *) echo "::error::Invalid audit-level"; exit 1 ;;
@@ -121,12 +129,12 @@ jobs:
           failed=0
           checked=0
           report() {
-            if [ "$FAIL" = true ]; then echo "::error::$1"; else echo "::warning::$1"; fi
+            if [ "$FAIL" = true ]; then annotation error "$1"; else annotation warning "$1"; fi
             failed=$((failed + 1))
           }
           tracked_list="$RUNNER_TEMP/audit-tracked-files"
           if ! git ls-files -z -- "$wd" > "$tracked_list"; then
-            echo "::error::git ls-files failed for working-directory '$wd'"
+            annotation error "git ls-files failed for working-directory '$wd'"
             exit 1
           fi
           mapfile -d '' -t tracked < "$tracked_list"
@@ -151,6 +159,9 @@ jobs:
                      "--trusted-host", "--no-binary", "--only-binary", "--prefer-binary",
                      "--require-hashes", "--use-feature", "--progress-bar"}
 
+          def safe(text):
+              return str(text).replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+
           def is_remote(value):
               v = value.strip().lower()
               return ("://" in v and not v.startswith("file:")) or re.match(r"^(git|hg|svn|bzr)\+", v) is not None
@@ -159,7 +170,7 @@ jobs:
               if is_remote(value):
                   errors.append(f"{where}: direct URL/VCS requirement '{value}' cannot be audited without building it; depend on a released version instead")
               else:
-                  print(f"::warning::{where}: local path requirement '{value}' is not audited")
+                  print(f"::warning::{safe(where)}: local path requirement '{safe(value)}' is not audited")
 
           def logical_lines(path):
               with open(path, encoding="utf-8") as fh:
@@ -221,7 +232,7 @@ jobs:
                       elif opt == "--pre":
                           allow_pre = True
                       elif opt in IGNORED:
-                          print(f"::notice::{where}: ignoring '{opt}'; versions are resolved from PyPI metadata only")
+                          print(f"::notice::{safe(where)}: ignoring '{safe(opt)}'; versions are resolved from PyPI metadata only")
                       else:
                           errors.append(f"{where}: unsupported requirements option '{opt}'")
                       continue
@@ -270,7 +281,16 @@ jobs:
                   return Version(items[0].version)
               return None
 
-          parse(os.path.realpath(top), False)
+          top_path = os.path.realpath(top)
+          try:
+              # Windows realpath can leave a path such as one starting with "::" relative.
+              inside = os.path.isabs(top_path) and os.path.commonpath([root, top_path]) == root
+          except (OSError, ValueError):
+              inside = False
+          if os.path.islink(top) or not inside or not os.path.isfile(top_path):
+              errors.append(f"{top}: requirements file is a symlink or not a file inside the repository; not read")
+          else:
+              parse(top_path, False)
           pins = []
           for where, name, spec in reqs:
               try:
@@ -282,7 +302,8 @@ jobs:
                           errors.append(f"{where}: no released version of {name} matches '{combined}'")
                           continue
                       version = max(matches)
-                      print(f"{where}: resolved {name}{spec or ' (unpinned)'} -> {version}")
+                      message = f"{where}: resolved {name}{spec or ' (unpinned)'} -> {version}"
+                      print(f"note: {safe(message)}")
                   pins.append((name, version))
               except InvalidVersion as exc:
                   errors.append(f"{where}: {name}: {exc}")
@@ -303,30 +324,34 @@ jobs:
               with open(os.path.join(outdir, f"pins-{i}.txt"), "w", encoding="utf-8") as out:
                   out.writelines(f"{n}=={v}\n" for n, v in bucket.items())
           for e in errors:
-              print(f"resolve error: {e}")
+              print(f"resolve error: {safe(e)}")
           sys.exit(1 if errors else 0)
           PY
           python_ready=false
           for f in "${tracked[@]}"; do
-            name=$(basename "$f")
-            dir=$(dirname "$f")
+            name=${f##*/}
+            dir=.
+            if [[ "$f" == */* ]]; then dir=${f%/*}; fi
             if [ "$name" = package-lock.json ] || [ "$name" = npm-shrinkwrap.json ]; then
               checked=$((checked + 1))
-              echo "Auditing $f"
-              if ! (cd "$dir" && npm audit --package-lock-only --ignore-scripts --audit-level="$AUDIT_LEVEL"); then
+              printf 'Auditing %s\n' "$(escape_log "$f")"
+              if ! (cd -- "$dir" && npm audit --package-lock-only --ignore-scripts --audit-level="$AUDIT_LEVEL") 2>&1 |
+                while IFS= read -r line || [ -n "$line" ]; do
+                  printf 'npm audit: %s\n' "$(escape_log "$line")"
+                done; then
                 report "npm audit reported findings or could not complete for $f"
               fi
             elif [[ "$name" =~ ^requirements([._-].*)?\.txt$ ]] && [ "$PYTHON_AUDIT" = true ]; then
               checked=$((checked + 1))
               if [ "$python_ready" = false ]; then
-                if python3 -m venv "$RUNNER_TEMP/audit-venv" && "$RUNNER_TEMP/audit-venv/bin/pip" install --quiet --disable-pip-version-check pip-audit==2.9.0; then
+                if python3 -I -m venv "$RUNNER_TEMP/audit-venv" && "$RUNNER_TEMP/audit-venv/bin/python" -I -m pip install --quiet --disable-pip-version-check pip-audit==2.9.0; then
                   python_ready=true
                 else
                   report "Could not install pip-audit"
                   continue
                 fi
               fi
-              echo "Auditing $f"
+              printf 'Auditing %s\n' "$(escape_log "$f")"
               problem=""
               pins_dir=$(mktemp -d "$RUNNER_TEMP/pins.XXXXXX")
               if ! "$RUNNER_TEMP/audit-venv/bin/python" -I "$RUNNER_TEMP/resolve-requirements.py" . "$f" "$pins_dir"; then
@@ -334,7 +359,7 @@ jobs:
               fi
               for pins in "$pins_dir"/pins-*.txt; do
                 [ -e "$pins" ] || continue
-                if ! "$RUNNER_TEMP/audit-venv/bin/pip-audit" --disable-pip --no-deps -r "$pins"; then
+                if ! "$RUNNER_TEMP/audit-venv/bin/python" -I -m pip_audit --disable-pip --no-deps -r "$pins"; then
                   problem="${problem:+$problem; }pip-audit reported findings or could not complete"
                 fi
               done
@@ -342,7 +367,7 @@ jobs:
             fi
           done
           if [ "$checked" -eq 0 ]; then
-            echo "::notice::No npm lockfile or requirements file to audit under '$wd'"
+            annotation notice "No npm lockfile or requirements file to audit under '$wd'"
           fi
           {
             echo "### Dependency audit"

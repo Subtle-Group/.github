@@ -57,6 +57,11 @@ jobs:
           REQUIRE_LOCK: ${{ inputs.require-lockfile }}
         run: |
           set -euo pipefail
+          report_error() {
+            local text=${1//'%'/%25}
+            text=${text//$'\r'/%0D}
+            printf '::error::%s\n' "${text//$'\n'/%0A}"
+          }
           if [ -z "$WD" ]; then echo "::error::working-directory must not be empty; use '.' for the repository root"; exit 1; fi
           wd="$WD"
           while [ "${wd#./}" != "$wd" ]; do wd="${wd#./}"; done
@@ -65,9 +70,13 @@ jobs:
           case "$wd" in
             /*|..|../*|*/..|*/../*) echo "::error::working-directory must be a relative path inside the repository"; exit 1 ;;
           esac
-          test -d "$wd" || { echo "::error::working-directory '$WD' does not exist or is not a directory"; exit 1; }
+          test -d "$wd" || { report_error "working-directory '$WD' does not exist or is not a directory"; exit 1; }
+          if [[ "$wd" == *$'\r'* || "$wd" == *$'\n'* ]]; then
+            report_error "working-directory '$wd' must not contain line breaks"
+            exit 1
+          fi
           WD="$wd"
-          test -f "$WD/package.json" || { echo "::error::No package.json in $WD"; exit 1; }
+          test -f "$WD/package.json" || { report_error "No package.json in $WD"; exit 1; }
           # The root lockfile only covers a nested directory that is a workspace of the
           # root project (or is recorded as a package in a v2+ root lockfile).
           root_covers() {
@@ -97,7 +106,8 @@ jobs:
               with open("package-lock.json", encoding="utf-8") as fh:
                   lock = json.load(fh)
           except (OSError, ValueError, AttributeError) as exc:
-              print(f"Could not read root package.json/package-lock.json: {exc}")
+              safe = str(exc).replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+              print(f"Could not read root package.json/package-lock.json: {safe}")
               sys.exit(1)
           if isinstance(workspaces, dict):
               workspaces = workspaces.get("packages") or []
@@ -125,12 +135,11 @@ jobs:
             if [ "$REQUIRE_LOCK" = "true" ]; then
               hint=""
               if [ "$WD" != . ] && [ -f package-lock.json ]; then hint=" (the root package-lock.json does not cover it: not a root workspace)"; fi
-              echo "::error::No npm lockfile found for $WD$hint"
+              report_error "No npm lockfile found for $WD$hint"
               exit 1
             fi
           fi
-          echo "lock=$lock" >> "$GITHUB_OUTPUT"
-          echo "mode=$mode" >> "$GITHUB_OUTPUT"
+          printf 'lock=%s\nmode=%s\n' "$lock" "$mode" >> "$GITHUB_OUTPUT"
 
       - name: Set up Node.js with npm cache
         if: steps.lock.outputs.lock != ''
