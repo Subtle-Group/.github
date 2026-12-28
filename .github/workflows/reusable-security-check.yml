@@ -141,7 +141,7 @@ jobs:
           # Resolves requirements to exact pins using PyPI metadata only: pip is never
           # invoked on the repository's requirements, so no package build code can run.
           cat > "$RUNNER_TEMP/resolve-requirements.py" <<'PY'
-          import json, os, re, shlex, sys, urllib.parse, urllib.request
+          import codecs, json, os, re, shlex, sys, urllib.parse, urllib.request
           from packaging.requirements import InvalidRequirement, Requirement
           from packaging.specifiers import SpecifierSet
           from packaging.utils import canonicalize_name
@@ -172,9 +172,27 @@ jobs:
               else:
                   print(f"::warning::{safe(where)}: local path requirement '{safe(value)}' is not audited")
 
+          BOMS = [(codecs.BOM_UTF32_LE, "utf-32"), (codecs.BOM_UTF32_BE, "utf-32"),
+                  (codecs.BOM_UTF8, "utf-8-sig"),
+                  (codecs.BOM_UTF16_LE, "utf-16"), (codecs.BOM_UTF16_BE, "utf-16")]
+
+          def read_text(path):
+              # Mirrors pip's auto_decode: BOM, then PEP 263 coding line, else UTF-8.
+              # Anything undecodable raises, so the audit fails closed.
+              with open(path, "rb") as fh:
+                  data = fh.read()
+              for bom, enc in BOMS:
+                  if data.startswith(bom):
+                      return data.decode(enc).lstrip("﻿")
+              for line in data.split(b"\n")[:2]:
+                  if line.lstrip().startswith(b"#"):
+                      m = re.search(rb"coding[:=]\s*([-\w.]+)", line)
+                      if m:
+                          return data.decode(m.group(1).decode("ascii")).lstrip("﻿")
+              return data.decode("utf-8").lstrip("﻿")
+
           def logical_lines(path):
-              with open(path, encoding="utf-8") as fh:
-                  raw = fh.read().splitlines()
+              raw = read_text(path).splitlines()
               buf, start = "", None
               for n, line in enumerate(raw, 1):
                   if start is None:
@@ -199,13 +217,13 @@ jobs:
 
           def parse(path, constraint):
               global allow_pre
-              if path in seen:
+              if (path, constraint) in seen:
                   return
-              seen.add(path)
+              seen.add((path, constraint))
               rel = os.path.relpath(path, root)
               try:
                   lines = list(logical_lines(path))
-              except (OSError, UnicodeDecodeError) as exc:
+              except (OSError, UnicodeError, LookupError) as exc:
                   errors.append(f"{rel}: cannot read: {exc}")
                   return
               for n, line in lines:
