@@ -1,0 +1,154 @@
+name: Reusable Security Check
+
+on:
+  workflow_call:
+    inputs:
+      node-version:
+        description: Node.js version
+        type: string
+        default: '22'
+      working-directory:
+        description: Directory to audit; '.' audits the whole repository
+        type: string
+        default: '.'
+      audit-level:
+        description: npm audit severity threshold (low, moderate, high, critical)
+        type: string
+        default: high
+      fail-on-findings:
+        description: Set false to report findings as warnings during initial adoption
+        type: boolean
+        default: true
+      python-audit:
+        description: Audit Python requirements files with pip-audit
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  security:
+    name: Secret and dependency checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ inputs.node-version }}
+          package-manager-cache: false
+
+      - name: Check tracked files for secrets and environment files
+        env:
+          FAIL: ${{ inputs.fail-on-findings }}
+        run: |
+          python3 - <<'PY'
+          import os, re, subprocess, sys
+
+          files = subprocess.check_output(["git", "ls-files", "-z"]).decode("utf-8", "replace").split("\0")
+          allowed_env = re.compile(r"(^|\.)(example|sample|template|dist)$", re.I)
+          patterns = {
+              "private key": re.compile(r"-----BEGIN (?:RSA |EC |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY-----"),
+              "GitHub token": re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{60,})\b"),
+              "AWS access key": re.compile(r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b"),
+              "Paystack secret key": re.compile(r"\bsk_(?:live|test)_[A-Za-z0-9]{24,}\b"),
+              "Slack token": re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{20,}\b"),
+              "service account key": re.compile(r'"type"\s*:\s*"service_account"[\s\S]*"private_key"\s*:\s*"'),
+          }
+          findings = []
+          for path in filter(None, files):
+              name = os.path.basename(path)
+              lower = name.lower()
+              if lower == ".env" or lower.startswith(".env.") or lower.endswith(".env"):
+                  if not allowed_env.search(lower):
+                      findings.append((path, 0, "tracked environment file"))
+              if lower.endswith((".p12", ".pfx")) or lower in ("id_rsa", "id_ed25519", "serviceaccountkey.json"):
+                  findings.append((path, 0, "tracked credential file"))
+              if os.path.islink(path) or not os.path.isfile(path):
+                  continue
+              if os.path.getsize(path) > 2_000_000:
+                  continue
+              with open(path, "rb") as fh:
+                  raw = fh.read()
+              if b"\0" in raw:
+                  continue
+              text = raw.decode("utf-8", "replace")
+              for label, pattern in patterns.items():
+                  m = pattern.search(text)
+                  if m:
+                      findings.append((path, text.count("\n", 0, m.start()) + 1, label))
+
+          level = "error" if os.environ["FAIL"] == "true" else "warning"
+          for path, line, label in findings:
+              safe = path.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+              print(f"::{level}::{safe}:{line}: {label}; value not printed")
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as out:
+              out.write(f"### Secret and environment hygiene\n\nFindings: {len(findings)}\n\n")
+          if findings and level == "error":
+              sys.exit(1)
+          PY
+
+      - name: Audit dependencies
+        if: ${{ !cancelled() }}
+        env:
+          WD: ${{ inputs.working-directory }}
+          AUDIT_LEVEL: ${{ inputs.audit-level }}
+          FAIL: ${{ inputs.fail-on-findings }}
+          PYTHON_AUDIT: ${{ inputs.python-audit }}
+        run: |
+          set -uo pipefail
+          case "$WD" in
+            /*|..|../*|*/..|*/../*) echo "::error::working-directory must be a relative path inside the repository"; exit 1 ;;
+          esac
+          case "$AUDIT_LEVEL" in
+            low|moderate|high|critical) ;;
+            *) echo "::error::Invalid audit-level"; exit 1 ;;
+          esac
+          failed=0
+          checked=0
+          report() {
+            if [ "$FAIL" = true ]; then echo "::error::$1"; else echo "::warning::$1"; fi
+            failed=$((failed + 1))
+          }
+          mapfile -d '' -t tracked < <(git ls-files -z -- "$WD")
+          python_ready=false
+          for f in "${tracked[@]}"; do
+            name=$(basename "$f")
+            dir=$(dirname "$f")
+            if [ "$name" = package-lock.json ] || [ "$name" = npm-shrinkwrap.json ]; then
+              checked=$((checked + 1))
+              echo "Auditing $f"
+              if ! (cd "$dir" && npm audit --package-lock-only --ignore-scripts --audit-level="$AUDIT_LEVEL"); then
+                report "npm audit reported findings or could not complete for $f"
+              fi
+            elif [[ "$name" =~ ^requirements([._-].*)?\.txt$ ]] && [ "$PYTHON_AUDIT" = true ]; then
+              checked=$((checked + 1))
+              if [ "$python_ready" = false ]; then
+                if python3 -m venv "$RUNNER_TEMP/audit-venv" && "$RUNNER_TEMP/audit-venv/bin/pip" install --quiet --disable-pip-version-check pip-audit==2.9.0; then
+                  python_ready=true
+                else
+                  report "Could not install pip-audit"
+                  continue
+                fi
+              fi
+              echo "Auditing $f"
+              if ! "$RUNNER_TEMP/audit-venv/bin/pip-audit" --disable-pip --no-deps -r "$f"; then
+                report "pip-audit reported findings or could not complete for $f"
+              fi
+            fi
+          done
+          {
+            echo "### Dependency audit"
+            echo
+            echo "Manifests checked: $checked. Manifests with findings or audit errors: $failed."
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ "$failed" -gt 0 ] && [ "$FAIL" = true ]; then exit 1; fi
+          exit 0
+

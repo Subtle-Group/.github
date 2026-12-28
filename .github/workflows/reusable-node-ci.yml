@@ -1,0 +1,143 @@
+name: Reusable Node CI
+
+on:
+  workflow_call:
+    inputs:
+      node-version:
+        description: Node.js version
+        type: string
+        default: '22'
+      working-directory:
+        description: Directory containing package.json
+        type: string
+        default: '.'
+      lint:
+        description: Run the lint script when present
+        type: boolean
+        default: true
+      typecheck:
+        description: Run the typecheck script when present
+        type: boolean
+        default: true
+      test:
+        description: Run the test script when present
+        type: boolean
+        default: true
+      build:
+        description: Run the build script when present
+        type: boolean
+        default: true
+      require-lockfile:
+        description: Fail when no npm lockfile exists
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  ci:
+    name: Node CI
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+        working-directory: ${{ inputs.working-directory }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Detect npm lockfile
+        id: lock
+        working-directory: .
+        env:
+          WD: ${{ inputs.working-directory }}
+          REQUIRE_LOCK: ${{ inputs.require-lockfile }}
+        run: |
+          set -euo pipefail
+          case "$WD" in
+            /*|..|../*|*/..|*/../*) echo "::error::working-directory must be a relative path inside the repository"; exit 1 ;;
+          esac
+          test -f "$WD/package.json" || { echo "::error::No package.json in $WD"; exit 1; }
+          if [ -f "$WD/package-lock.json" ]; then
+            lock="$WD/package-lock.json"
+            mode=ci
+          elif [ -f "$WD/npm-shrinkwrap.json" ]; then
+            lock="$WD/npm-shrinkwrap.json"
+            mode=ci
+          elif [ -f package-lock.json ]; then
+            lock=package-lock.json
+            mode=root
+          else
+            lock=""
+            mode=install
+            if [ "$REQUIRE_LOCK" = "true" ]; then
+              echo "::error::No npm lockfile found for $WD"
+              exit 1
+            fi
+          fi
+          echo "lock=$lock" >> "$GITHUB_OUTPUT"
+          echo "mode=$mode" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Node.js with npm cache
+        if: steps.lock.outputs.lock != ''
+        uses: actions/setup-node@v7
+        with:
+          node-version: ${{ inputs.node-version }}
+          cache: npm
+          cache-dependency-path: ${{ steps.lock.outputs.lock }}
+
+      - name: Set up Node.js without cache
+        if: steps.lock.outputs.lock == ''
+        uses: actions/setup-node@v7
+        with:
+          node-version: ${{ inputs.node-version }}
+          package-manager-cache: false
+
+      - name: Install dependencies
+        env:
+          MODE: ${{ steps.lock.outputs.mode }}
+        run: |
+          set -euo pipefail
+          case "$MODE" in
+            ci) npm ci ;;
+            root) (cd "$GITHUB_WORKSPACE" && npm ci) ;;
+            install) npm install --no-audit --no-fund ;;
+          esac
+
+      - name: Lint, typecheck, test and build
+        env:
+          RUN_LINT: ${{ inputs.lint }}
+          RUN_TYPECHECK: ${{ inputs.typecheck }}
+          RUN_TEST: ${{ inputs.test }}
+          RUN_BUILD: ${{ inputs.build }}
+          CI: "true"
+        run: |
+          set -euo pipefail
+          for script in lint typecheck test build; do
+            case "$script" in
+              lint) enabled="$RUN_LINT" ;;
+              typecheck) enabled="$RUN_TYPECHECK" ;;
+              test) enabled="$RUN_TEST" ;;
+              build) enabled="$RUN_BUILD" ;;
+            esac
+            echo "::group::$script"
+            if [ "$enabled" != true ]; then
+              echo "Skipping $script: disabled by caller."
+            else
+              present=$(SCRIPT="$script" node -e '
+                const p = require("./package.json");
+                const s = (p.scripts || {})[process.env.SCRIPT];
+                process.stdout.write(s && !s.includes("no test specified") ? "yes" : "no");
+              ')
+              if [ "$present" = yes ]; then
+                npm run "$script"
+              else
+                echo "Skipping $script: no $script script defined."
+              fi
+            fi
+            echo "::endgroup::"
+          done
+
