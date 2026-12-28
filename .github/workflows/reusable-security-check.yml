@@ -185,10 +185,17 @@ jobs:
                   if data.startswith(bom):
                       return data.decode(enc).lstrip("﻿")
               for line in data.split(b"\n")[:2]:
-                  if line.lstrip().startswith(b"#"):
+                  # pip only honours a declaration on a line whose first byte is "#".
+                  if line[:1] == b"#":
                       m = re.search(rb"coding[:=]\s*([-\w.]+)", line)
                       if m:
-                          return data.decode(m.group(1).decode("ascii")).lstrip("﻿")
+                          name = m.group(1).decode("ascii")
+                          try:
+                              is_utf8 = codecs.lookup(name).name == "utf-8"
+                          except LookupError:
+                              is_utf8 = False
+                          if not is_utf8:
+                              raise UnicodeError(f"unsupported coding declaration '{name}'; use UTF-8 or a BOM")
               return data.decode("utf-8").lstrip("﻿")
 
           def logical_lines(path):
@@ -197,7 +204,7 @@ jobs:
               for n, line in enumerate(raw, 1):
                   if start is None:
                       start = n
-                  if line.endswith("\\"):
+                  if line.endswith("\\") and not re.match(r"\s*#", line):
                       buf += line[:-1]
                       continue
                   yield start, re.sub(r"(^|\s+)#.*$", "", buf + line).strip()
@@ -244,7 +251,7 @@ jobs:
                       if opt in ("-r", "--requirement", "-c", "--constraint"):
                           nested = include(path, value, where)
                           if nested:
-                              parse(nested, constraint or opt in ("-c", "--constraint"))
+                              parse(nested, opt in ("-c", "--constraint"))
                       elif opt in ("-e", "--editable"):
                           unauditable(where, value)
                       elif opt == "--pre":
