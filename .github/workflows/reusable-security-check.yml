@@ -49,7 +49,7 @@ jobs:
         env:
           FAIL: ${{ inputs.fail-on-findings }}
         run: |
-          python3 - <<'PY'
+          python3 -I - <<'PY'
           import os, re, subprocess, sys
 
           files = subprocess.check_output(["git", "ls-files", "-z"]).decode("utf-8", "replace").split("\0")
@@ -104,9 +104,24 @@ jobs:
           PYTHON_AUDIT: ${{ inputs.python-audit }}
         run: |
           set -uo pipefail
-          case "$WD" in
+          escape_log() {
+            local text=${1//'%'/%25}
+            text=${text//$'\r'/%0D}
+            printf '%s' "${text//$'\n'/%0A}"
+          }
+          annotation() {
+            printf '::%s::%s\n' "$1" "$(escape_log "$2")"
+          }
+          if [ -z "$WD" ]; then echo "::error::working-directory must not be empty; use '.' for the whole repository"; exit 1; fi
+          wd="$WD"
+          while [ "${wd#./}" != "$wd" ]; do wd="${wd#./}"; done
+          while [ "${wd%/}" != "$wd" ] && [ "$wd" != / ]; do wd="${wd%/}"; done
+          [ -n "$wd" ] || wd=.
+          case "$wd" in
             /*|..|../*|*/..|*/../*) echo "::error::working-directory must be a relative path inside the repository"; exit 1 ;;
           esac
+          if [ ! -e "$wd" ]; then annotation error "working-directory '$wd' does not exist"; exit 1; fi
+          if [ ! -d "$wd" ]; then annotation error "working-directory '$wd' is not a directory"; exit 1; fi
           case "$AUDIT_LEVEL" in
             low|moderate|high|critical) ;;
             *) echo "::error::Invalid audit-level"; exit 1 ;;
@@ -114,36 +129,271 @@ jobs:
           failed=0
           checked=0
           report() {
-            if [ "$FAIL" = true ]; then echo "::error::$1"; else echo "::warning::$1"; fi
+            if [ "$FAIL" = true ]; then annotation error "$1"; else annotation warning "$1"; fi
             failed=$((failed + 1))
           }
-          mapfile -d '' -t tracked < <(git ls-files -z -- "$WD")
+          tracked_list="$RUNNER_TEMP/audit-tracked-files"
+          if ! git ls-files -z -- "$wd" > "$tracked_list"; then
+            annotation error "git ls-files failed for working-directory '$wd'"
+            exit 1
+          fi
+          mapfile -d '' -t tracked < "$tracked_list"
+          # Resolves requirements to exact pins using PyPI metadata only: pip is never
+          # invoked on the repository's requirements, so no package build code can run.
+          cat > "$RUNNER_TEMP/resolve-requirements.py" <<'PY'
+          import codecs, json, os, re, shlex, sys, urllib.parse, urllib.request
+          from packaging.requirements import InvalidRequirement, Requirement
+          from packaging.specifiers import SpecifierSet
+          from packaging.utils import canonicalize_name
+          from packaging.version import InvalidVersion, Version
+
+          root = os.path.realpath(sys.argv[1])
+          top = sys.argv[2]
+          outdir = sys.argv[3]
+          errors = []
+          reqs = []          # (source, Requirement)
+          constraints = {}   # canonical name -> SpecifierSet
+          allow_pre = False
+          seen = set()
+          IGNORED = {"-i", "--index-url", "--extra-index-url", "--no-index", "-f", "--find-links",
+                     "--trusted-host", "--no-binary", "--only-binary", "--prefer-binary",
+                     "--require-hashes", "--use-feature", "--progress-bar"}
+
+          def safe(text):
+              return str(text).replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+
+          def is_remote(value):
+              v = value.strip().lower()
+              return ("://" in v and not v.startswith("file:")) or re.match(r"^(git|hg|svn|bzr)\+", v) is not None
+
+          def unauditable(where, value):
+              if is_remote(value):
+                  errors.append(f"{where}: direct URL/VCS requirement '{value}' cannot be audited without building it; depend on a released version instead")
+              else:
+                  print(f"::warning::{safe(where)}: local path requirement '{safe(value)}' is not audited")
+
+          BOMS = [(codecs.BOM_UTF32_LE, "utf-32"), (codecs.BOM_UTF32_BE, "utf-32"),
+                  (codecs.BOM_UTF8, "utf-8-sig"),
+                  (codecs.BOM_UTF16_LE, "utf-16"), (codecs.BOM_UTF16_BE, "utf-16")]
+
+          def read_text(path):
+              # Mirrors pip's auto_decode: BOM, then PEP 263 coding line, else UTF-8.
+              # Anything undecodable raises, so the audit fails closed.
+              with open(path, "rb") as fh:
+                  data = fh.read()
+              for bom, enc in BOMS:
+                  if data.startswith(bom):
+                      return data.decode(enc).lstrip("﻿")
+              for line in data.split(b"\n")[:2]:
+                  # pip only honours a declaration on a line whose first byte is "#".
+                  if line[:1] == b"#":
+                      m = re.search(rb"coding[:=]\s*([-\w.]+)", line)
+                      if m:
+                          name = m.group(1).decode("ascii")
+                          try:
+                              is_utf8 = codecs.lookup(name).name == "utf-8"
+                          except LookupError:
+                              is_utf8 = False
+                          if not is_utf8:
+                              raise UnicodeError(f"unsupported coding declaration '{name}'; use UTF-8 or a BOM")
+              return data.decode("utf-8").lstrip("﻿")
+
+          def logical_lines(path):
+              raw = read_text(path).splitlines()
+              buf, start = "", None
+              for n, line in enumerate(raw, 1):
+                  if start is None:
+                      start = n
+                  if line.endswith("\\") and not re.match(r"\s*#", line):
+                      buf += line[:-1]
+                      continue
+                  yield start, re.sub(r"(^|\s+)#.*$", "", buf + line).strip()
+                  buf, start = "", None
+              if buf:
+                  yield start, re.sub(r"(^|\s+)#.*$", "", buf).strip()
+
+          def include(parent, target, where):
+              if is_remote(target) or target.lower().startswith("file:"):
+                  errors.append(f"{where}: remote or URL include '{target}' is not supported")
+                  return None
+              path = os.path.realpath(os.path.join(os.path.dirname(parent), target))
+              if os.path.commonpath([root, path]) != root or not os.path.isfile(path):
+                  errors.append(f"{where}: include '{target}' is not a file inside the repository")
+                  return None
+              return path
+
+          def parse(path, constraint):
+              global allow_pre
+              if (path, constraint) in seen:
+                  return
+              seen.add((path, constraint))
+              rel = os.path.relpath(path, root)
+              try:
+                  lines = list(logical_lines(path))
+              except (OSError, UnicodeError, LookupError) as exc:
+                  errors.append(f"{rel}: cannot read: {exc}")
+                  return
+              for n, line in lines:
+                  where = f"{rel}:{n}"
+                  if not line:
+                      continue
+                  if line.startswith("-"):
+                      try:
+                          tokens = shlex.split(line)
+                      except ValueError as exc:
+                          errors.append(f"{where}: cannot parse option line: {exc}")
+                          continue
+                      opt, value = tokens[0], tokens[1] if len(tokens) > 1 else ""
+                      if opt.startswith("--") and "=" in opt:
+                          opt, value = opt.split("=", 1)
+                      elif re.match(r"^-[rceif].", opt):
+                          opt, value = opt[:2], opt[2:]
+                      if opt in ("-r", "--requirement", "-c", "--constraint"):
+                          nested = include(path, value, where)
+                          if nested:
+                              parse(nested, opt in ("-c", "--constraint"))
+                      elif opt in ("-e", "--editable"):
+                          unauditable(where, value)
+                      elif opt == "--pre":
+                          allow_pre = True
+                      elif opt in IGNORED:
+                          print(f"::notice::{safe(where)}: ignoring '{safe(opt)}'; versions are resolved from PyPI metadata only")
+                      else:
+                          errors.append(f"{where}: unsupported requirements option '{opt}'")
+                      continue
+                  # Per-requirement options such as --hash only affect installation.
+                  text = line.split(" -", 1)[0].split("\t-", 1)[0].strip()
+                  looks_like_path = text.startswith((".", "/", "~")) or "\\" in text or re.search(r"\.(whl|zip|tar\.gz|tar\.bz2|tgz)$", text)
+                  if is_remote(text) or text.lower().startswith("file:") or looks_like_path:
+                      if not constraint:
+                          unauditable(where, text)
+                      continue
+                  try:
+                      req = Requirement(text)
+                  except InvalidRequirement as exc:
+                      errors.append(f"{where}: invalid requirement '{text}': {exc}")
+                      continue
+                  if req.url:
+                      if not constraint:
+                          unauditable(where, req.url)
+                      continue
+                  name = canonicalize_name(req.name)
+                  if constraint:
+                      constraints[name] = constraints.get(name, SpecifierSet()) & req.specifier
+                  else:
+                      reqs.append((where, name, req.specifier))
+
+          cache = {}
+          def pypi_versions(name):
+              if name not in cache:
+                  url = f"https://pypi.org/pypi/{urllib.parse.quote(name)}/json"
+                  request = urllib.request.Request(url, headers={"User-Agent": "subtle-security-check"})
+                  with urllib.request.urlopen(request, timeout=30) as resp:
+                      data = json.load(resp)
+                  versions = []
+                  for raw, files in data.get("releases", {}).items():
+                      if files and not all(f.get("yanked") for f in files):
+                          try:
+                              versions.append(Version(raw))
+                          except InvalidVersion:
+                              pass
+                  cache[name] = versions
+              return cache[name]
+
+          def exact_pin(spec):
+              items = list(spec)
+              if len(items) == 1 and items[0].operator in ("==", "===") and "*" not in items[0].version:
+                  return Version(items[0].version)
+              return None
+
+          top_path = os.path.realpath(top)
+          try:
+              # Windows realpath can leave a path such as one starting with "::" relative.
+              inside = os.path.isabs(top_path) and os.path.commonpath([root, top_path]) == root
+          except (OSError, ValueError):
+              inside = False
+          if os.path.islink(top) or not inside or not os.path.isfile(top_path):
+              errors.append(f"{top}: requirements file is a symlink or not a file inside the repository; not read")
+          else:
+              parse(top_path, False)
+          pins = []
+          for where, name, spec in reqs:
+              try:
+                  version = exact_pin(spec)
+                  if version is None:
+                      combined = spec & constraints.get(name, SpecifierSet())
+                      matches = list(combined.filter(pypi_versions(name), prereleases=True if allow_pre else None))
+                      if not matches:
+                          errors.append(f"{where}: no released version of {name} matches '{combined}'")
+                          continue
+                      version = max(matches)
+                      message = f"{where}: resolved {name}{spec or ' (unpinned)'} -> {version}"
+                      print(f"note: {safe(message)}")
+                  pins.append((name, version))
+              except InvalidVersion as exc:
+                  errors.append(f"{where}: {name}: {exc}")
+              except Exception as exc:
+                  errors.append(f"{where}: could not resolve {name}: {exc}")
+
+          # pip-audit rejects one file listing a name twice with different pins, so
+          # spread differing pins (e.g. per-marker variants) across several files.
+          buckets = []
+          for name, version in dict.fromkeys(pins):
+              for bucket in buckets:
+                  if name not in bucket:
+                      bucket[name] = version
+                      break
+              else:
+                  buckets.append({name: version})
+          for i, bucket in enumerate(buckets):
+              with open(os.path.join(outdir, f"pins-{i}.txt"), "w", encoding="utf-8") as out:
+                  out.writelines(f"{n}=={v}\n" for n, v in bucket.items())
+          for e in errors:
+              print(f"resolve error: {safe(e)}")
+          sys.exit(1 if errors else 0)
+          PY
           python_ready=false
           for f in "${tracked[@]}"; do
-            name=$(basename "$f")
-            dir=$(dirname "$f")
+            name=${f##*/}
+            dir=.
+            if [[ "$f" == */* ]]; then dir=${f%/*}; fi
             if [ "$name" = package-lock.json ] || [ "$name" = npm-shrinkwrap.json ]; then
               checked=$((checked + 1))
-              echo "Auditing $f"
-              if ! (cd "$dir" && npm audit --package-lock-only --ignore-scripts --audit-level="$AUDIT_LEVEL"); then
+              printf 'Auditing %s\n' "$(escape_log "$f")"
+              if ! (cd -- "$dir" && npm audit --package-lock-only --ignore-scripts --audit-level="$AUDIT_LEVEL") 2>&1 |
+                while IFS= read -r line || [ -n "$line" ]; do
+                  printf 'npm audit: %s\n' "$(escape_log "$line")"
+                done; then
                 report "npm audit reported findings or could not complete for $f"
               fi
             elif [[ "$name" =~ ^requirements([._-].*)?\.txt$ ]] && [ "$PYTHON_AUDIT" = true ]; then
               checked=$((checked + 1))
               if [ "$python_ready" = false ]; then
-                if python3 -m venv "$RUNNER_TEMP/audit-venv" && "$RUNNER_TEMP/audit-venv/bin/pip" install --quiet --disable-pip-version-check pip-audit==2.9.0; then
+                if python3 -I -m venv "$RUNNER_TEMP/audit-venv" && "$RUNNER_TEMP/audit-venv/bin/python" -I -m pip install --quiet --disable-pip-version-check pip-audit==2.9.0; then
                   python_ready=true
                 else
                   report "Could not install pip-audit"
                   continue
                 fi
               fi
-              echo "Auditing $f"
-              if ! "$RUNNER_TEMP/audit-venv/bin/pip-audit" --no-deps -r "$f"; then
-                report "pip-audit reported findings or could not complete for $f"
+              printf 'Auditing %s\n' "$(escape_log "$f")"
+              problem=""
+              pins_dir=$(mktemp -d "$RUNNER_TEMP/pins.XXXXXX")
+              if ! "$RUNNER_TEMP/audit-venv/bin/python" -I "$RUNNER_TEMP/resolve-requirements.py" . "$f" "$pins_dir"; then
+                problem="some requirements could not be resolved"
               fi
+              for pins in "$pins_dir"/pins-*.txt; do
+                [ -e "$pins" ] || continue
+                if ! "$RUNNER_TEMP/audit-venv/bin/python" -I -m pip_audit --disable-pip --no-deps -r "$pins"; then
+                  problem="${problem:+$problem; }pip-audit reported findings or could not complete"
+                fi
+              done
+              if [ -n "$problem" ]; then report "$f: $problem"; fi
             fi
           done
+          if [ "$checked" -eq 0 ]; then
+            annotation notice "No npm lockfile or requirements file to audit under '$wd'"
+          fi
           {
             echo "### Dependency audit"
             echo

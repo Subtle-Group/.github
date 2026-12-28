@@ -14,7 +14,7 @@ jobs:
     with: { node-version: '22', working-directory: '.' }
 ```
 
-The workflow installs dependencies with `npm ci` and the npm cache, then runs the `lint`, `typecheck`, `test`, and `build` scripts that exist in `package.json`. Set any of `lint`, `typecheck`, `test`, or `build` to `false` to skip that step. A lockfile is required by default; for a repository without one, set `require-lockfile: false`.
+The workflow installs dependencies with `npm ci` and the npm cache, then runs the `lint`, `typecheck`, `test`, and `build` scripts that exist in `package.json`. Set any of `lint`, `typecheck`, `test`, or `build` to `false` to skip that step. A lockfile is required by default; for a repository without one, set `require-lockfile: false`. A nested `working-directory` without its own lockfile only uses the root `package-lock.json` when it is a root npm workspace.
 
 ## Adopt shared security checks
 
@@ -26,7 +26,7 @@ jobs:
     with: { fail-on-findings: true }
 ```
 
-This checks tracked files for environment files, credential files, and common secret patterns without printing matched values. It also runs `npm audit` for npm lockfiles and `pip-audit` for Python requirements files. Set `fail-on-findings: false` to report warnings while adopting the check. It complements GitHub secret scanning and CodeQL.
+This checks tracked files for environment files, credential files, and common secret patterns without printing matched values. It also runs `npm audit` for npm lockfiles and `pip-audit` for Python requirements files. Requirements are never installed or built: exact pins are audited as written, ranges and unpinned names are resolved to the newest matching release from PyPI metadata, local paths are skipped with a warning, and direct URL/VCS requirements are reported as audit errors. Set `fail-on-findings: false` to report warnings while adopting the check. It complements GitHub secret scanning and CodeQL.
 
 Both workflows use read-only repository permissions and do not deploy anything. Callers that define their own permissions should grant `contents: read`.
 
