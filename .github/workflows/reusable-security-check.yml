@@ -139,7 +139,7 @@ jobs:
                 fi
               fi
               echo "Auditing $f"
-              if ! "$RUNNER_TEMP/audit-venv/bin/pip-audit" --disable-pip --no-deps -r "$f"; then
+              if ! "$RUNNER_TEMP/audit-venv/bin/pip-audit" --no-deps -r "$f"; then
                 report "pip-audit reported findings or could not complete for $f"
               fi
             fi
