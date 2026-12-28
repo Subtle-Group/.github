@@ -57,24 +57,75 @@ jobs:
           REQUIRE_LOCK: ${{ inputs.require-lockfile }}
         run: |
           set -euo pipefail
-          case "$WD" in
+          if [ -z "$WD" ]; then echo "::error::working-directory must not be empty; use '.' for the repository root"; exit 1; fi
+          wd="$WD"
+          while [ "${wd#./}" != "$wd" ]; do wd="${wd#./}"; done
+          while [ "${wd%/}" != "$wd" ] && [ "$wd" != / ]; do wd="${wd%/}"; done
+          [ -n "$wd" ] || wd=.
+          case "$wd" in
             /*|..|../*|*/..|*/../*) echo "::error::working-directory must be a relative path inside the repository"; exit 1 ;;
           esac
+          test -d "$wd" || { echo "::error::working-directory '$WD' does not exist or is not a directory"; exit 1; }
+          WD="$wd"
           test -f "$WD/package.json" || { echo "::error::No package.json in $WD"; exit 1; }
+          # The root lockfile only covers a nested directory that is a workspace of the
+          # root project (or is recorded as a package in a v2+ root lockfile).
+          root_covers() {
+            [ "$WD" != . ] && [ -f package.json ] && [ -f package-lock.json ] || return 1
+            python3 -I - "$WD" <<'PY'
+          import fnmatch, json, sys
+
+          wd = sys.argv[1]
+          def norm(p):
+              while p.startswith("./"):
+                  p = p[2:]
+              return p.rstrip("/")
+
+          def matches(pattern, path):
+              pat, parts = norm(pattern).split("/"), path.split("/")
+              def walk(i, j):
+                  if i == len(pat):
+                      return j == len(parts)
+                  if pat[i] == "**":
+                      return any(walk(i + 1, k) for k in range(j, len(parts) + 1))
+                  return j < len(parts) and fnmatch.fnmatchcase(parts[j], pat[i]) and walk(i + 1, j + 1)
+              return walk(0, 0)
+
+          try:
+              with open("package.json", encoding="utf-8") as fh:
+                  workspaces = json.load(fh).get("workspaces") or []
+              with open("package-lock.json", encoding="utf-8") as fh:
+                  lock = json.load(fh)
+          except (OSError, ValueError, AttributeError) as exc:
+              print(f"Could not read root package.json/package-lock.json: {exc}")
+              sys.exit(1)
+          if isinstance(workspaces, dict):
+              workspaces = workspaces.get("packages") or []
+          patterns = [p for p in workspaces if isinstance(p, str)] if isinstance(workspaces, list) else []
+          include = [p for p in patterns if not p.startswith("!")]
+          exclude = [p[1:] for p in patterns if p.startswith("!")]
+          in_workspaces = any(matches(p, wd) for p in include) and not any(matches(p, wd) for p in exclude)
+          in_lock = isinstance(lock, dict) and isinstance(lock.get("lockfileVersion"), int) \
+              and lock["lockfileVersion"] >= 2 and isinstance(lock.get("packages"), dict) and wd in lock["packages"]
+          sys.exit(0 if in_workspaces or in_lock else 1)
+          PY
+          }
           if [ -f "$WD/package-lock.json" ]; then
             lock="$WD/package-lock.json"
             mode=ci
           elif [ -f "$WD/npm-shrinkwrap.json" ]; then
             lock="$WD/npm-shrinkwrap.json"
             mode=ci
-          elif [ -f package-lock.json ]; then
+          elif root_covers; then
             lock=package-lock.json
             mode=root
           else
             lock=""
             mode=install
             if [ "$REQUIRE_LOCK" = "true" ]; then
-              echo "::error::No npm lockfile found for $WD"
+              hint=""
+              if [ "$WD" != . ] && [ -f package-lock.json ]; then hint=" (the root package-lock.json does not cover it: not a root workspace)"; fi
+              echo "::error::No npm lockfile found for $WD$hint"
               exit 1
             fi
           fi
